@@ -1,176 +1,95 @@
-import os
-import json
+"""Interactive CLI entrypoint for Email Agent (supports --demo and HITL approval)."""
 
-from typing import TypedDict
+from __future__ import annotations
 
-from dotenv import load_dotenv
-from imap_tools import MailBox, AND
+import argparse
+import sys
+import uuid
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
 from langchain.chat_models import init_chat_model
-from langchain_core.tools import tool
+from langchain_core.messages import HumanMessage, SystemMessage
+from langgraph.types import Command
 
-from langgraph.prebuilt import ToolNode
-from langgraph.graph import StateGraph, START, END
+from email_agent.config import Settings
+from email_agent.graph import build_graph
+from email_agent.mailbox import EmailClient, ImapEmailClient, InMemoryEmailClient
 
-load_dotenv()
 
-IMAP_HOST = os.getenv("IMAP_HOST")
-IMAP_FOLDER = os.getenv("IMAP_FOLDER", "INBOX")  # Use INBOX as default
-IMAP_USER = os.getenv("IMAP_USER")
-IMAP_PASS = os.getenv("IMAP_PASSWORD")  # Match the variable name in .env
+SYSTEM_PROMPT = (
+    "You are an email assistant that helps users manage their inbox. "
+    "You can list unread emails, read emails, search emails, and mark emails as read. "
+    "Always summarize clearly and cite email UIDs."
+)
 
-CHAT_MODEL = 'qwen3:latest'
 
-class ChatState(TypedDict):
-    messages: list
+def _create_client(settings: Settings, demo: bool) -> EmailClient:
+    if demo:
+        return InMemoryEmailClient()
+    return ImapEmailClient(settings)
 
-def connect():
+
+def run_cli(demo: bool = False) -> None:
+    settings = Settings.from_env()
     try:
-        print(f"Connecting to {IMAP_HOST} with user {IMAP_USER}")
-        mail_box = MailBox(IMAP_HOST)
-        mail_box.login(IMAP_USER, IMAP_PASS, initial_folder=IMAP_FOLDER)
-        print("Successfully connected to email")
-        return mail_box
-    except Exception as e:
-        print(f"Error connecting to email: {e}")
-        return None
+        client = _create_client(settings, demo=demo)
+    except ValueError as exc:
+        print(f"Configuration error: {exc}")
+        print("Tip: run with `python main.py --demo` to try the in-memory sample inbox.")
+        raise SystemExit(1)
 
-@tool
-def list_unread_emails():
-    """"
-        Return a bullet list of every UNREAD message's UID, subject, date and sender.
-    """
-    print("Listing unread emails...")
-    
-    with connect() as mail_box:
-        unread_emails = list(mail_box.fetch(criteria=AND(seen=False), headers_only=True, mark_seen=False))
-        
-    if not unread_emails:
-        return "No unread emails."
-    
-    response = json.dumps(
-        {
-            "emails": [
-                {
-                    "uid": mail.uid,
-                    "subject": mail.subject,
-                    "date": mail.date.astimezone().strftime("%Y-%m-%d %H:%M:%S"),
-                    "sender": mail.from_
-                }
-                for mail in unread_emails
-            ]
-        }
-    )
-    return response
-    
-@tool    
-def summarize_email(uid):
-    """"
-        Summarize the email with the given imap UID. Returns a short summary of the email's content and body in plain text.
-    """
-    print(f"Summarizing email {uid}...")
-    
-    with connect() as mail_box:
-        email = next(mail_box.fetch(AND(uid=uid), mark_seen=False), None)
-        if not email:
-            return f"Could not summarize email {uid}."
-        
-        prompt = (
-            "Summarize the following email:\n\n"
-            f"Subject: {email.subject}\n"
-            f"From: {email.from_}\n"
-            f"Date: {email.date.astimezone().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
-            f"{email.text or email.html}"
-        
-        )
-        return naive_llm.invoke(prompt).content
+    model = init_chat_model(settings.chat_model, model_provider=settings.model_provider)
+    graph = build_graph(model, client, require_confirmation=True)
+    config = {"configurable": {"thread_id": str(uuid.uuid4())}}
 
-@tool
-def mark_email_as_read(uid):
-    """Mark the email with the given UID as read."""
-    print(f"Marking email {uid} as read...")
-    
-    with connect() as mail_box:
-        mail_box.flag(mail_box.fetch(AND(uid=uid)), '\\Seen', True)
-        return f"Email {uid} marked as read."
+    mode_label = "Demo Inbox" if demo else f"IMAP ({settings.imap_user})"
+    print(f"Email Agent [{mode_label}] — model: {settings.chat_model}")
+    print("Type a request or 'exit' to quit.\n")
 
-@tool
-def read_email(uid):
-    """Read the full content of the email with the given UID."""
-    print(f"Reading email {uid}...")
-    
-    with connect() as mail_box:
-        email = next(mail_box.fetch(AND(uid=uid), mark_seen=False), None)
-        if not email:
-            return f"Could not find email {uid}."
-        
-        content = email.text or email.html
-        return {
-            "subject": email.subject,
-            "from": email.from_,
-            "date": email.date.astimezone().strftime("%Y-%m-%d %H:%M:%S"),
-            "body": content[:1000] + ("..." if len(content) > 1000 else "")
-        }
-
-llm = init_chat_model(CHAT_MODEL, model_provider='ollama')
-
-llm = llm.bind_tools([list_unread_emails, summarize_email, mark_email_as_read, read_email])
-
-naive_llm = init_chat_model(CHAT_MODEL, model_provider='ollama')
-        
-def llm_node(state):
-    response = llm.invoke(state['messages'])
-    return { 'messages': state['messages'] + [response] }
-
-def router(state):
-    last_message = state['messages'][-1]
-    return 'tools' if getattr(last_message, 'tool_calls', None) else 'end'
-
-tool_node = ToolNode([list_unread_emails, summarize_email, mark_email_as_read, read_email])
-
-def tools_node(state):
-    result = tool_node.invoke(state)
-    return { 'messages': state['messages'] + result['messages'] }
-
-builder = StateGraph(ChatState)
-builder.add_node('llm', llm_node)
-builder.add_node('tools', tools_node)
-builder.add_edge(START, 'llm')
-builder.add_edge('tools', 'llm')
-builder.add_conditional_edges('llm', router, {'tools': 'tools', 'end': END})
-
-graph = builder.compile()
-
-def validate_env_vars():
-    required_vars = ["IMAP_HOST", "IMAP_USER", "IMAP_PASS", "IMAP_FOLDER"]
-    missing = [var for var in required_vars if not os.getenv(var)]
-    if missing:
-        print(f"Missing required environment variables: {', '.join(missing)}")
-        return False
-    return True
-
-if __name__ == "__main__":
-    system_message = {
-        "role": "system", 
-        "content": "You are an email assistant that helps users manage their inbox. You can list unread emails, summarize emails, and read email content."
-    }
-    state = { 'messages': [system_message]}
-    
-    print("📧 Email Assistant")
-    print("Type your question about emails or type 'exit' to quit.\n")
-    
+    first_turn = True
     while True:
         try:
-            user_input = input(">> ")
-            if user_input.lower() in ['exit', 'quit']:
+            user_input = input(">> ").strip()
+            if not user_input:
+                continue
+            if user_input.lower() in {"exit", "quit"}:
                 print("Goodbye!")
                 break
-            
-            state['messages'].append({'role': 'user', 'content': user_input})
-            state = graph.invoke(state)
-            print(f"\n🤖: {state['messages'][-1].content}\n")
+
+            messages = (
+                [SystemMessage(content=SYSTEM_PROMPT), HumanMessage(content=user_input)]
+                if first_turn
+                else [HumanMessage(content=user_input)]
+            )
+            first_turn = False
+            result = graph.invoke({"messages": messages}, config=config)
+
+            while "__interrupt__" in result:
+                payload = result["__interrupt__"][0].value
+                prompt = payload.get("prompt", "Approve action?")
+                approval = input(f"[Approval Required] {prompt} [y/N]: ").strip()
+                result = graph.invoke(Command(resume=approval), config=config)
+
+            print(f"\nAssistant: {result['messages'][-1].content}\n")
         except KeyboardInterrupt:
             print("\nExiting...")
             break
-        except Exception as e:
-            print(f"\nError: {e}")
+        except Exception as exc:
+            print(f"\nError: {exc}\n")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="LangGraph Email Assistant")
+    parser.add_argument(
+        "--demo",
+        action="store_true",
+        help="Use an in-memory sample inbox instead of connecting to an IMAP server",
+    )
+    args = parser.parse_args()
+    run_cli(demo=args.demo)
+
+
+if __name__ == "__main__":
+    main()
