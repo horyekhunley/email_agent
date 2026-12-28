@@ -15,7 +15,7 @@ def _is_approved(decision: Any) -> bool:
     if isinstance(decision, bool):
         return decision
     if isinstance(decision, dict):
-        return bool(decision.get("approved"))
+        return decision.get("approved") is True
     if isinstance(decision, str):
         return decision.strip().lower() in {"y", "yes", "true", "approve", "approved"}
     return False
@@ -43,7 +43,7 @@ def build_tools(client: EmailClient, *, require_confirmation: bool = True) -> li
     @tool
     def search_emails(query: str, limit: int = 10) -> str:
         """Search emails by keyword across subject, sender, and body."""
-        matches = client.search_emails(query, limit=limit)
+        matches = client.search_emails(query, limit=max(1, min(limit, 100)))
         if not matches:
             return f"No emails matched '{query}'."
         return json.dumps({"emails": [item.model_dump() for item in matches]})

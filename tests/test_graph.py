@@ -131,3 +131,11 @@ def test_triage_email_structured():
     assert isinstance(triage, EmailTriageResult)
     assert triage.priority == "high"
     assert triage.action_required is True
+
+
+def test_approval_requires_literal_boolean_for_dict():
+    from email_agent.tools import _is_approved
+
+    assert _is_approved({"approved": True})
+    assert not _is_approved({"approved": "false"})
+    assert not _is_approved({"approved": 1})
